@@ -2,6 +2,8 @@
 
 usage: python -m bot.publish           投稿
        python -m bot.publish --whoami  トークンから見えるIGアカウントのIDを出す(IG_USER_ID の確認用)
+止まる仕組み: アカウント単位で通らないエラー(スパム判定のブロック、トークン無効、権限不足など)を受けたら
+  data/PAUSED に理由を書いて止まる。ファイルがある間は定時実行が何もしない。再開はファイルを消してコミット。
 環境変数: IG_USER_ID, IG_ACCESS_TOKEN, IMAGE_BASE_URL (画像を公開しているURLの親。末尾スラッシュなし)
 トークンは Meta の統合ログイン(Unified login)で発行したシステムユーザーアクセストークン。無期限なので更新は不要。
 """
@@ -16,13 +18,32 @@ import requests
 from bot.generate import HISTORY, ROOT, TODAY, load_history
 
 API = f'https://graph.facebook.com/{os.environ.get("IG_API_VERSION", "v26.0")}'
+PAUSE = ROOT / "data" / "PAUSED"
+
+# 翌日に再実行しても通らない(=毎日ぶつけると悪化しうる)エラー
+# 4/17/32/613: 回数制限・ブロック  10/200: 権限  190: トークン無効  2207051: スパム判定でブロック
+STOP_CODES = {4, 10, 17, 32, 190, 200, 613}
+STOP_SUBCODES = {2207051}
+
+
+def pause(reason):
+    PAUSE.write_text(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n{reason}\n"
+                     "再開するときはこのファイルを消してコミットする\n")
 
 
 def call(method, path, **params):
     params["access_token"] = os.environ["IG_ACCESS_TOKEN"]
     r = requests.request(method, f"{API}/{path}", params=params, timeout=60)
     if not r.ok:
-        raise SystemExit(f"Instagram API error {r.status_code}: {r.text}")
+        msg = f"Instagram API error {r.status_code}: {r.text}"
+        try:
+            err = r.json().get("error", {})
+        except ValueError:
+            err = {}
+        if err.get("error_subcode") in STOP_SUBCODES or err.get("code") in STOP_CODES:
+            pause(msg)
+            msg += f"\n→ 自動投稿を止めた({PAUSE.relative_to(ROOT)} を作成)"
+        raise SystemExit(msg)
     return r.json()
 
 
@@ -38,6 +59,8 @@ def wait_ready(container_id):
 
 
 def publish():
+    if PAUSE.exists():
+        raise SystemExit(f"停止中: {PAUSE.relative_to(ROOT)}\n{PAUSE.read_text()}")
     post = json.loads(TODAY.read_text())
     history = load_history()
     if any(h["date"] == post["date"] for h in history):
