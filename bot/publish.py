@@ -9,6 +9,7 @@ usage: python -m bot.publish           投稿
 """
 import json
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -47,15 +48,30 @@ def call(method, path, **params):
     return r.json()
 
 
+# 準備完了の問い合わせ間隔(秒)。Meta の推奨は「1分に1回程度・5分まで」。
+# 画像は数秒で終わることが多いので最初だけ短くし、あとは間をあける(計 約5分)
+POLL_WAITS = (10, 20, 30, 60, 60, 60, 60)
+
+
 def wait_ready(container_id):
-    for _ in range(30):
+    for wait in POLL_WAITS:
+        time.sleep(wait)
         status = call("GET", container_id, fields="status_code")["status_code"]
         if status == "FINISHED":
             return
         if status in ("ERROR", "EXPIRED"):
             raise SystemExit(f"container {container_id}: {status}")
-        time.sleep(5)
     raise SystemExit(f"container {container_id}: timeout")
+
+
+def check_quota(user):
+    """24時間あたりの投稿枠に空きがあるか。枠は時間で戻るので、埋まっていても止めない(その日だけ見送る)"""
+    data = call("GET", f"{user}/content_publishing_limit", fields="quota_usage,config")["data"]
+    usage = data[0].get("quota_usage", 0) if data else 0
+    total = (data[0].get("config") or {}).get("quota_total", 0) if data else 0
+    print(f"投稿枠: {usage}/{total or '?'} (直近24時間)")
+    if total and usage >= total:
+        raise SystemExit(f"投稿枠が埋まっている({usage}/{total})。今日は見送り")
 
 
 def publish():
@@ -68,8 +84,11 @@ def publish():
     user = os.environ["IG_USER_ID"]
     base = os.environ["IMAGE_BASE_URL"]
     images = sorted((ROOT / "posts" / post["date"]).glob("*.jpg"))
+    check_quota(user)
     children = []
-    for img in images:
+    for i, img in enumerate(images):
+        if i:
+            time.sleep(random.uniform(3, 8))              # 連打に見えないよう間をあける
         url = f'{base}/posts/{post["date"]}/{img.name}'
         cid = call("POST", f"{user}/media", image_url=url, is_carousel_item="true")["id"]
         wait_ready(cid)
